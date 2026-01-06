@@ -1,0 +1,91 @@
+diff --git a/go/tools/builders/nogo_main.go b/go/tools/builders/nogo_main.go
+--- a/go/tools/builders/nogo_main.go
++++ b/go/tools/builders/nogo_main.go
+@@ -21,6 +21,8 @@ package main
+ import (
+ 	"bytes"
++	"encoding/csv"
+ 	"encoding/gob"
+ 	"errors"
+ 	"flag"
+@@ -34,6 +36,8 @@ import (
+ 	"path/filepath"
+ 	"reflect"
+ 	"regexp"
++	"runtime"
++	"runtime/pprof"
+ 	"sort"
+ 	"strings"
+ 	"sync"
+@@ -41,9 +45,63 @@ import (
+ 	"golang.org/x/tools/go/analysis"
+ 	"golang.org/x/tools/go/gcexportdata"
+ 	"golang.org/x/tools/internal/facts"
++	"time"
+ )
+
+ const nogoBaseConfigName = "_base"
++const nogoPprofDir = "/tmp/nogo_pprof"
++
++// isPprofEnabled checks if profiling is enabled by looking for the marker file
++func isPprofEnabled() bool {
++	markerFile := filepath.Join(nogoPprofDir, ".enabled")
++	_, err := os.Stat(markerFile)
++	return err == nil
++}
++
++func writeProfile(pkgPath, analyzerName, profileType string, writeFunc func(*os.File)) {
++	if !isPprofEnabled() {
++		return
++	}
++	safePkg := strings.ReplaceAll(strings.ReplaceAll(pkgPath, "/", "_"), ".", "_")
++	filename := filepath.Join(nogoPprofDir, fmt.Sprintf("%s_%s_%s.prof", safePkg, analyzerName, profileType))
++	f, err := os.Create(filename)
++	if err != nil {
++		return
++	}
++	defer f.Close()
++	writeFunc(f)
++}
++
++func writeTimingData(pkgPath, analyzerName string, duration time.Duration) {
++	if !isPprofEnabled() {
++		return
++	}
++	csvFile := filepath.Join(nogoPprofDir, "timing.csv")
++	f, err := os.OpenFile(csvFile, os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0644)
++	if err != nil {
++		return
++	}
++	defer f.Close()
++	w := csv.NewWriter(f)
++	defer w.Flush()
++	if fi, _ := f.Stat(); fi.Size() == 0 {
++		w.Write([]string{"package", "analyzer", "duration_ns", "duration_ms"})
++	}
++	w.Write([]string{
++		pkgPath,
++		analyzerName,
++		fmt.Sprintf("%d", duration.Nanoseconds()),
++		fmt.Sprintf("%.3f", float64(duration.Nanoseconds())/1e6),
++	})
++}
+
+ func init() {
+ 	if err := analysis.Validate(analyzers); err != nil {
+@@ -454,7 +512,15 @@ func (act *action) execOnce() {
+ 		}
+ 	}()
+ 	if !act.pkg.illTyped || pass.Analyzer.RunDespiteErrors {
++		start := time.Now()
+ 		act.result, err = pass.Analyzer.Run(pass)
++		duration := time.Since(start)
++		writeTimingData(pass.Pkg.Path(), pass.Analyzer.Name, duration)
++		writeProfile(pass.Pkg.Path(), pass.Analyzer.Name, "heap", func(f *os.File) {
++			runtime.GC()
++			pprof.WriteHeapProfile(f)
++		})
++
+ 		if err == nil {
+ 			if got, want := reflect.TypeOf(act.result), pass.Analyzer.ResultType; got != want {
+ 				err = fmt.Errorf(

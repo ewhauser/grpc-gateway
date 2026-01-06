@@ -1,0 +1,100 @@
+diff --git i/go/tools/builders/nogo_main.go w/go/tools/builders/nogo_main.go
+index 4e8aef8..a45c038 100644
+--- i/go/tools/builders/nogo_main.go
++++ w/go/tools/builders/nogo_main.go
+@@ -21,6 +21,7 @@ package main
+
+ import (
+ 	"bytes"
++	"encoding/csv"
+ 	"encoding/gob"
+ 	"errors"
+ 	"flag"
+@@ -38,6 +39,7 @@ import (
+ 	"sort"
+ 	"strings"
+ 	"sync"
++	"time"
+
+ 	"golang.org/x/tools/go/analysis"
+ 	"golang.org/x/tools/go/gcexportdata"
+@@ -457,7 +459,14 @@ func (act *action) execOnce() {
+ 		}
+ 	}()
+ 	if !act.pkg.illTyped || pass.Analyzer.RunDespiteErrors {
++		// Time the analyzer execution
++		start := time.Now()
+ 		act.result, err = pass.Analyzer.Run(pass)
++		duration := time.Since(start)
++
++		// Write performance data to CSV
++		writePerformanceData(pass.Pkg.Path(), pass.Analyzer.Name, duration)
++
+ 		if err == nil {
+ 			if got, want := reflect.TypeOf(act.result), pass.Analyzer.ResultType; got != want {
+ 				err = fmt.Errorf(
+@@ -758,3 +767,64 @@ func (m *factMultiFlag) Set(v string) error {
+ 	(*m)[parts[0]] = parts[1]
+ 	return nil
+ }
++
++var (
++	perfWriteMutex  sync.Mutex
++	perfFileHeaders = make(map[string]bool)
++)
++
++// writePerformanceData writes analyzer performance data to a CSV file
++func writePerformanceData(packagePath, analyzerName string, duration time.Duration) {
++	// Create target name by replacing slashes and other special characters with underscores
++	targetName := strings.ReplaceAll(packagePath, "/", "_")
++	targetName = strings.ReplaceAll(targetName, ".", "_")
++	targetName = strings.ReplaceAll(targetName, "-", "_")
++
++	// Create /tmp/nogo_perf directory if it doesn't exist
++	perfDir := "/tmp/nogo_perf"
++	if err := os.MkdirAll(perfDir, 0755); err != nil {
++		// Don't fail the analysis if we can't create the perf directory
++		return
++	}
++
++	// Create CSV filename
++	csvFile := filepath.Join(perfDir, targetName+".csv")
++
++	// Use mutex to ensure thread-safe file operations
++	perfWriteMutex.Lock()
++	defer perfWriteMutex.Unlock()
++
++	// Check if we've already written headers for this file
++	needHeaders := !perfFileHeaders[csvFile]
++
++	// Open file for appending (create if doesn't exist)
++	file, err := os.OpenFile(csvFile, os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0644)
++	if err != nil {
++		// Don't fail the analysis if we can't write perf data
++		return
++	}
++	defer file.Close()
++
++	writer := csv.NewWriter(file)
++	defer writer.Flush()
++
++	// Write header if needed
++	if needHeaders {
++		if err := writer.Write([]string{"package", "analyzer", "duration_ns", "duration_ms"}); err != nil {
++			return
++		}
++		perfFileHeaders[csvFile] = true
++	}
++
++	// Write performance data
++	durationNs := duration.Nanoseconds()
++	durationMs := float64(durationNs) / 1e6
++	record := []string{
++		packagePath,
++		analyzerName,
++		fmt.Sprintf("%d", durationNs),
++		fmt.Sprintf("%.3f", durationMs),
++	}
++
++	writer.Write(record)
++}

@@ -13,3 +13,9 @@ vendor
 
 # Generated travis files
 .travis.yml
+
+# Benchmark results and profiles
+benchmarks/objectpath/results/
+/tmp/nogo_pprof/
+/tmp/nogo_perf/
+.claude

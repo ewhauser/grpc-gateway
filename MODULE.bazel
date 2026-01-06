@@ -11,6 +11,14 @@ bazel_dep(name = "rules_license", version = "1.0.0")
 bazel_dep(name = "rules_python", version = "1.7.0")
 bazel_dep(name = "rules_proto", version = "7.1.0")
 bazel_dep(name = "rules_go", version = "0.59.0", repo_name = "io_bazel_rules_go")
+single_version_override(
+    module_name = "rules_go",
+    patch_strip = 1,
+    patches = [
+        "//:third_party/rules_go/0002-add-nogo-pprof-profiling.patch",
+    ],
+)
+
 bazel_dep(name = "rules_shell", version = "0.6.1")
 bazel_dep(name = "gazelle", version = "0.47.0", repo_name = "bazel_gazelle")
 bazel_dep(name = "bazel_skylib", version = "1.9.0")
@@ -24,6 +32,7 @@ bazel_dep(name = "rules_rust", version = "0.68.1")
 
 go_sdk = use_extension("@io_bazel_rules_go//go:extensions.bzl", "go_sdk")
 go_sdk.download(version = "1.24.0")
+go_sdk.nogo(nogo = "//:nogo")
 
 go_deps = use_extension("@bazel_gazelle//:extensions.bzl", "go_deps")
 go_deps.from_file(go_mod = ":go.mod")
@@ -50,12 +59,30 @@ go_deps.module(
     sum = "h1:vU5i/LfpvrRCpgM/VPfJLg5KjxD3E+hfT1SH+d9zLwg=",
     version = "v0.21.1-0.20240508182429-e35e4ccd0d2d",
 )
+go_deps.module(
+    path = "go.uber.org/nilaway",
+    sum = "h1:g3BCLExlgKmPrOYZxhjqyNz4ySS1X3ULGzhacN0XNnk=",
+    version = "v0.0.0-20251208195206-89df5f7e6199",
+)
+
+# Transitive dependencies for nilaway
+go_deps.module(
+    path = "github.com/klauspost/compress",
+    sum = "h1:c/Cqfb0r+Yi+JtIEq73FWXVkRonBlf0CRNYc8Zttxdo=",
+    version = "v1.18.0",
+)
+go_deps.module_override(
+    patch_strip = 1,
+    patches = ["//:third_party/x_tools/0001-objectpath-reduce-allocations.patch"],
+    path = "golang.org/x/tools",
+)
 use_repo(
     go_deps,
     "com_github_antihax_optional",
     "com_github_bazelbuild_buildtools_v7",
     "com_github_golang_protobuf",
     "com_github_google_go_cmp",
+    "com_github_klauspost_compress",
     "com_github_rogpeppe_fastuuid",
     "in_yaml_go_yaml_v3",
     "org_golang_google_genproto_googleapis_api",
@@ -66,6 +93,7 @@ use_repo(
     "org_golang_x_oauth2",
     "org_golang_x_text",
     "org_golang_x_tools",
+    "org_uber_go_nilaway",
 )
 
 non_module_deps = use_extension(":non_module_deps.bzl", "non_module_deps")
