@@ -1,9 +1,12 @@
 #!/bin/bash
 # Fully reproducible nogo benchmark comparison using git branches.
 #
-# This script compares nogo build performance between:
+# This script compares nogo analyzer performance between:
 # - nogo-benchmark-baseline: Without objectpath allocations patch
 # - nogo-benchmark-patched: With objectpath allocations patch
+#
+# Uses pprof timing data (not wall time) for accurate measurement that
+# excludes Bazel download/cache operations.
 #
 # Usage:
 #   ./nogo_benchmark.sh [iterations]
@@ -15,12 +18,6 @@
 #   - Both benchmark branches must exist (either locally or on remote)
 #   - Bazel must be installed
 #   - No uncommitted changes that conflict with branch switching
-#
-# The script will:
-#   1. Save your current git state
-#   2. Run builds on each branch and collect timing data
-#   3. Restore your original git state
-#   4. Display comparison results
 
 set -e
 
@@ -32,6 +29,7 @@ ITERATIONS="${1:-3}"
 BASELINE_BRANCH="nogo-benchmark-baseline"
 PATCHED_BRANCH="nogo-benchmark-patched"
 BUILD_TARGETS="//utilities/... //internal/..."
+PPROF_DIR="/tmp/nogo_pprof"
 
 # Output directory
 TIMESTAMP=$(date +%Y%m%d_%H%M%S)
@@ -81,9 +79,9 @@ restore_git_state() {
     log_info "Restoring git state..."
 
     if [ "$ORIGINAL_BRANCH" = "detached" ]; then
-        git checkout "$ORIGINAL_COMMIT" 2>/dev/null
+        git checkout "$ORIGINAL_COMMIT" 2>/dev/null || true
     else
-        git checkout "$ORIGINAL_BRANCH" 2>/dev/null
+        git checkout "$ORIGINAL_BRANCH" 2>/dev/null || true
     fi
 
     if [ "$STASHED" = true ]; then
@@ -95,6 +93,9 @@ restore_git_state() {
 # Trap to ensure we restore git state on exit
 cleanup() {
     local exit_code=$?
+    # Disable profiling
+    rm -f "$PPROF_DIR/.enabled" 2>/dev/null || true
+
     if [ $exit_code -ne 0 ]; then
         log_error "Script failed, restoring git state..."
     fi
@@ -107,25 +108,48 @@ trap cleanup EXIT
 branch_exists() {
     local branch="$1"
     git rev-parse --verify "$branch" &>/dev/null || \
-    git rev-parse --verify "origin/$branch" &>/dev/null
+    git rev-parse --verify "origin/$branch" &>/dev/null || \
+    git rev-parse --verify "fork/$branch" &>/dev/null
 }
 
-# Run a single build and return elapsed time in milliseconds
+# Enable pprof profiling
+enable_profiling() {
+    rm -rf "$PPROF_DIR"
+    mkdir -p "$PPROF_DIR"
+    touch "$PPROF_DIR/.enabled"
+}
+
+# Get total analyzer time from timing.csv (in milliseconds)
+get_analyzer_time() {
+    if [ -f "$PPROF_DIR/timing.csv" ]; then
+        # Sum all duration_ns values and convert to ms
+        awk -F, 'NR>1 {sum += $3} END {printf "%.0f", sum/1000000}' "$PPROF_DIR/timing.csv"
+    else
+        echo "0"
+    fi
+}
+
+# Run a single build and return analyzer time in milliseconds
 run_build() {
     local branch="$1"
     local iteration="$2"
 
-    # Clean build
-    bazel clean --expunge &>/dev/null
+    # Enable profiling and clean
+    enable_profiling
+    bazel clean &>/dev/null
 
-    # Time the build
-    local start=$(date +%s%N)
-    # Allow build to fail (nogo errors are expected)
+    # Run the build (allow failures from nogo errors)
     bazel build $BUILD_TARGETS 2>&1 | grep -E "(Elapsed time|ERROR:.*nogo)" > "$OUTPUT_DIR/${branch}_run${iteration}.log" || true
-    local end=$(date +%s%N)
 
-    local elapsed_ms=$(( (end - start) / 1000000 ))
-    echo "$elapsed_ms"
+    # Get analyzer time from pprof data
+    local analyzer_time=$(get_analyzer_time)
+
+    # Save timing.csv for this run
+    if [ -f "$PPROF_DIR/timing.csv" ]; then
+        cp "$PPROF_DIR/timing.csv" "$OUTPUT_DIR/${branch}_run${iteration}_timing.csv"
+    fi
+
+    echo "$analyzer_time"
 }
 
 # Run benchmarks for a branch
@@ -134,12 +158,15 @@ run_branch_benchmarks() {
     local results_file="$2"
 
     log_info "Checking out $branch..."
-    git checkout "$branch" 2>/dev/null || git checkout "origin/$branch" 2>/dev/null
+    git checkout "$branch" 2>/dev/null || \
+    git checkout "origin/$branch" 2>/dev/null || \
+    git checkout "fork/$branch" 2>/dev/null
 
     echo "# Results for $branch" > "$results_file"
     echo "# Timestamp: $(date)" >> "$results_file"
     echo "# Targets: $BUILD_TARGETS" >> "$results_file"
-    echo "iteration,elapsed_ms" >> "$results_file"
+    echo "# Metric: Total nogo analyzer time (ms)" >> "$results_file"
+    echo "iteration,analyzer_time_ms" >> "$results_file"
 
     local total=0
     for i in $(seq 1 $ITERATIONS); do
@@ -147,19 +174,12 @@ run_branch_benchmarks() {
         local elapsed=$(run_build "$branch" "$i")
         echo "$i,$elapsed" >> "$results_file"
         total=$((total + elapsed))
-        log_info "  Completed in ${elapsed}ms"
+        log_info "  Analyzer time: ${elapsed}ms"
     done
 
     local avg=$((total / ITERATIONS))
     echo "# Average: ${avg}ms" >> "$results_file"
     echo "$avg"
-}
-
-# Calculate percentage difference
-calc_improvement() {
-    local baseline="$1"
-    local patched="$2"
-    echo "scale=1; (($baseline - $patched) * 100) / $baseline" | bc
 }
 
 # Main execution
@@ -172,6 +192,7 @@ main() {
     echo "  Iterations:     $ITERATIONS"
     echo "  Build targets:  $BUILD_TARGETS"
     echo "  Output dir:     $OUTPUT_DIR"
+    echo "  Metric:         Total nogo analyzer time (pprof)"
     echo ""
 
     cd "$REPO_ROOT"
@@ -179,13 +200,13 @@ main() {
     # Check branches exist
     if ! branch_exists "$BASELINE_BRANCH"; then
         log_error "Branch '$BASELINE_BRANCH' not found"
-        log_info "Please ensure the benchmark branches exist. See NOGO_BENCHMARKING.md"
+        log_info "Fetch with: git fetch fork $BASELINE_BRANCH:$BASELINE_BRANCH"
         exit 1
     fi
 
     if ! branch_exists "$PATCHED_BRANCH"; then
         log_error "Branch '$PATCHED_BRANCH' not found"
-        log_info "Please ensure the benchmark branches exist. See NOGO_BENCHMARKING.md"
+        log_info "Fetch with: git fetch fork $PATCHED_BRANCH:$PATCHED_BRANCH"
         exit 1
     fi
 
@@ -211,27 +232,30 @@ main() {
     echo ""
 
     # Calculate and display results
-    improvement=$(calc_improvement "$baseline_avg" "$patched_avg")
-    diff_ms=$((baseline_avg - patched_avg))
+    if [ "$baseline_avg" -gt 0 ] && [ "$patched_avg" -gt 0 ]; then
+        diff_ms=$((baseline_avg - patched_avg))
+        # Calculate percentage with awk to avoid bc issues
+        improvement=$(awk "BEGIN {printf \"%.1f\", ($diff_ms * 100) / $baseline_avg}")
 
-    echo "=============================================="
-    echo "RESULTS"
-    echo "=============================================="
-    echo ""
-    echo "  Baseline (no patch):  ${baseline_avg}ms"
-    echo "  Patched:              ${patched_avg}ms"
-    echo "  ----------------------------------------"
-    echo "  Difference:           ${diff_ms}ms"
-    echo "  Improvement:          ${improvement}%"
-    echo ""
+        echo "=============================================="
+        echo "RESULTS"
+        echo "=============================================="
+        echo ""
+        echo "  Baseline (no patch):  ${baseline_avg}ms"
+        echo "  Patched:              ${patched_avg}ms"
+        echo "  ----------------------------------------"
+        echo "  Difference:           ${diff_ms}ms"
+        echo "  Improvement:          ${improvement}%"
+        echo ""
 
-    # Save summary
-    cat > "$OUTPUT_DIR/summary.txt" << EOF
+        # Save summary
+        cat > "$OUTPUT_DIR/summary.txt" << EOF
 nogo Benchmark Results
 ======================
 Date: $(date)
 Iterations: $ITERATIONS
 Build targets: $BUILD_TARGETS
+Metric: Total nogo analyzer time (pprof timing.csv)
 
 Results:
   Baseline average: ${baseline_avg}ms
@@ -242,11 +266,16 @@ Results:
 Files:
   baseline.csv - Individual baseline run times
   patched.csv  - Individual patched run times
+  *_timing.csv - Raw timing data per run
 EOF
+    else
+        log_error "Could not calculate results (baseline=$baseline_avg, patched=$patched_avg)"
+        log_info "Check that pprof profiling is enabled in the benchmark branches"
+    fi
 
     log_success "Results saved to: $OUTPUT_DIR"
     echo ""
-    echo "To view detailed logs:"
+    echo "To view detailed timing data:"
     echo "  cat $OUTPUT_DIR/baseline.csv"
     echo "  cat $OUTPUT_DIR/patched.csv"
 }
