@@ -71,6 +71,7 @@ go_deps.module(
     sum = "h1:c/Cqfb0r+Yi+JtIEq73FWXVkRonBlf0CRNYc8Zttxdo=",
     version = "v1.18.0",
 )
+# Apply objectpath allocations optimization patch (this is the patched branch)
 go_deps.module_override(
     patch_strip = 1,
     patches = ["//:third_party/x_tools/0001-objectpath-reduce-allocations.patch"],
